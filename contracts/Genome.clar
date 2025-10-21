@@ -68,6 +68,30 @@
     uint
 )
 
+(define-map reviews
+    {data-id: uint, reviewer: principal}
+    {
+        rating: uint,
+        comment: (string-utf8 250),
+        timestamp: uint,
+        data-owner: principal
+    }
+)
+
+(define-map review-stats
+    {data-id: uint}
+    {
+        total-rating: uint,
+        review-count: uint,
+        average-rating: uint
+    }
+)
+
+(define-map user-reputation
+    {user: principal}
+    {reputation-score: uint, total-reviews-received: uint}
+)
+
 (define-public (register-user)
     (let ((caller tx-sender))
         (match (map-get? users caller)
@@ -241,6 +265,84 @@
     )
 )
 
+(define-public (submit-review (data-id uint) (rating uint) (comment (string-utf8 250)))
+    (let
+        (
+            (caller tx-sender)
+            (data-info (unwrap! (map-get? genomic-data data-id) (err u404)))
+            (access-rec (map-get? buyer-data-access {buyer: caller, data-id: data-id}))
+            (existing-review (map-get? reviews {data-id: data-id, reviewer: caller}))
+            (data-owner (get owner data-info))
+            (current-stats (default-to {total-rating: u0, review-count: u0, average-rating: u0} (map-get? review-stats {data-id: data-id})))
+            (owner-rep (default-to {reputation-score: u0, total-reviews-received: u0} (map-get? user-reputation {user: data-owner})))
+        )
+        (asserts! (and (>= rating u1) (<= rating u5)) (err u400))
+        (asserts! (is-some access-rec) (err u401))
+        (asserts! (is-none existing-review) (err u402))
+        (asserts! (not (is-eq caller data-owner)) (err u403))
+        (map-set reviews {data-id: data-id, reviewer: caller} {rating: rating, comment: comment, timestamp: stacks-block-height, data-owner: data-owner})
+        (let
+            (
+                (new-total (+ (get total-rating current-stats) rating))
+                (new-count (+ (get review-count current-stats) u1))
+                (new-avg (/ new-total new-count))
+            )
+            (map-set review-stats {data-id: data-id} {total-rating: new-total, review-count: new-count, average-rating: new-avg})
+            (map-set user-reputation {user: data-owner} {reputation-score: (+ (get reputation-score owner-rep) rating), total-reviews-received: (+ (get total-reviews-received owner-rep) u1)})
+        )
+        (ok true)
+    )
+)
+
+(define-public (update-review (data-id uint) (new-rating uint) (new-comment (string-utf8 250)))
+    (let
+        (
+            (caller tx-sender)
+            (existing-review (unwrap! (map-get? reviews {data-id: data-id, reviewer: caller}) (err u405)))
+            (old-rating (get rating existing-review))
+            (data-owner (get data-owner existing-review))
+            (current-stats (unwrap! (map-get? review-stats {data-id: data-id}) (err u404)))
+            (owner-rep (unwrap! (map-get? user-reputation {user: data-owner}) (err u406)))
+        )
+        (asserts! (and (>= new-rating u1) (<= new-rating u5)) (err u400))
+        (map-set reviews {data-id: data-id, reviewer: caller} {rating: new-rating, comment: new-comment, timestamp: stacks-block-height, data-owner: data-owner})
+        (let
+            (
+                (adj-total (+ (- (get total-rating current-stats) old-rating) new-rating))
+                (new-avg (/ adj-total (get review-count current-stats)))
+            )
+            (map-set review-stats {data-id: data-id} {total-rating: adj-total, review-count: (get review-count current-stats), average-rating: new-avg})
+            (map-set user-reputation {user: data-owner} {reputation-score: (+ (- (get reputation-score owner-rep) old-rating) new-rating), total-reviews-received: (get total-reviews-received owner-rep)})
+        )
+        (ok true)
+    )
+)
+
+(define-public (delete-review (data-id uint) (reviewer principal))
+    (let
+        (
+            (caller tx-sender)
+            (existing-review (unwrap! (map-get? reviews {data-id: data-id, reviewer: reviewer}) (err u405)))
+            (data-owner (get data-owner existing-review))
+            (review-rating (get rating existing-review))
+            (current-stats (unwrap! (map-get? review-stats {data-id: data-id}) (err u404)))
+            (owner-rep (unwrap! (map-get? user-reputation {user: data-owner}) (err u406)))
+        )
+        (asserts! (or (is-eq caller reviewer) (is-eq caller data-owner)) (err u407))
+        (map-delete reviews {data-id: data-id, reviewer: reviewer})
+        (let
+            (
+                (new-total (- (get total-rating current-stats) review-rating))
+                (new-count (- (get review-count current-stats) u1))
+                (new-avg (if (is-eq new-count u0) u0 (/ new-total new-count)))
+            )
+            (map-set review-stats {data-id: data-id} {total-rating: new-total, review-count: new-count, average-rating: new-avg})
+            (map-set user-reputation {user: data-owner} {reputation-score: (- (get reputation-score owner-rep) review-rating), total-reviews-received: (- (get total-reviews-received owner-rep) u1)})
+        )
+        (ok true)
+    )
+)
+
 (define-read-only (get-user-info (user principal))
     (map-get? users user)
 )
@@ -332,5 +434,34 @@
             none
         )
         none
+    )
+)
+
+(define-read-only (get-review (data-id uint) (reviewer principal))
+    (map-get? reviews {data-id: data-id, reviewer: reviewer})
+)
+
+(define-read-only (get-review-stats (data-id uint))
+    (map-get? review-stats {data-id: data-id})
+)
+
+(define-read-only (get-average-rating (data-id uint))
+    (match (map-get? review-stats {data-id: data-id})
+        stats (ok (get average-rating stats))
+        (err u404)
+    )
+)
+
+(define-read-only (get-review-count (data-id uint))
+    (match (map-get? review-stats {data-id: data-id})
+        stats (ok (get review-count stats))
+        (ok u0)
+    )
+)
+
+(define-read-only (get-user-reputation (user principal))
+    (match (map-get? user-reputation {user: user})
+        rep (ok {average-reputation: (if (is-eq (get total-reviews-received rep) u0) u0 (/ (get reputation-score rep) (get total-reviews-received rep))), total-reviews: (get total-reviews-received rep)})
+        (ok {average-reputation: u0, total-reviews: u0})
     )
 )
